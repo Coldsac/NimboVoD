@@ -149,9 +149,52 @@ namespace NimboVoD.Cleaner
 
         private static readonly Regex EmptyBrackets = new Regex(@"\[\s*\]", RegexOptions.Compiled, TimeSpan.FromSeconds(2));
         private static readonly Regex YearPattern = new Regex(@"\b(?:19|20)\d{2}\b", RegexOptions.Compiled, TimeSpan.FromSeconds(2));
+        // S01E01, Season 1 Episode 1, and 1x01. 1x01 needs a real show name.
         private static readonly Regex EpisodePattern = new Regex(
-            @"^(.*?)\s+(?:s(\d{1,2})\s*e(\d{1,3})|(\d{1,2})x(\d{2,3}))\b\s*(.*)$",
+            @"(?:(?<![a-z0-9])s(?<s1>\d{1,2})\s*e(?<e1>\d{1,3})(?:\s*-?\s*e(?<e2>\d{1,3}))?"
+            + @"|(?<![a-z0-9])season\s+(?<s2>\d{1,2})\s+episode\s+(?<e3>\d{1,3})"
+            + @"|(?<![a-z0-9])(?<s3>\d{1,2})x(?<e4>\d{1,3})(?![a-z0-9]))",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            TimeSpan.FromSeconds(2));
+        private static readonly Regex SeasonPack = new Regex(
+            @"^(?<show>.+?)\s+(?:s(?<s1>\d{1,2})|season\s+(?<s2>\d{1,2}))$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            TimeSpan.FromSeconds(2));
+        private static readonly Regex LeadingEpisode = new Regex(
+            @"^s(?<s>\d{1,2})\s*e(?<e>\d{1,3})(?:\s*-?\s*e\d{1,3})?\b\s*(?<rest>.*)$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            TimeSpan.FromSeconds(2));
+        private static readonly Regex MovieGroup = new Regex(
+            @"\b(?:movies?|films?|cinema)\b",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            TimeSpan.FromSeconds(2));
+        private static readonly Regex SeriesGroup = new Regex(
+            @"\b(?:series|animes?|cartoons?|tv\s*shows?|tv\s*series)\b",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            TimeSpan.FromSeconds(2));
+        private static readonly Regex LiveGroup = new Regex(
+            @"\blive\b",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            TimeSpan.FromSeconds(2));
+        private static readonly Regex TvWord = new Regex(
+            @"\btv\b",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            TimeSpan.FromSeconds(2));
+        private static readonly Regex ShowWord = new Regex(
+            @"\bshows?\b",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            TimeSpan.FromSeconds(2));
+        private static readonly Regex Edge = new Regex(
+            @"^[\s\-–—:|]+|[\s\-–—:|]+$",
+            RegexOptions.Compiled,
+            TimeSpan.FromSeconds(2));
+        private static readonly Regex ArticleEdge = new Regex(
+            @"^(?:the|a|an)\b\s*",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            TimeSpan.FromSeconds(2));
+        private static readonly Regex BracketMarks = new Regex(
+            @"[\[\]]",
+            RegexOptions.Compiled,
             TimeSpan.FromSeconds(2));
         private static readonly Regex AttributePattern = new Regex(
             @"([A-Za-z0-9-]+)\s*=\s*(?:""([^""]*)""|'([^']*)')",
@@ -170,7 +213,6 @@ namespace NimboVoD.Cleaner
         private static readonly Regex NonWord = new Regex(@"[^a-z0-9]+", RegexOptions.Compiled, TimeSpan.FromSeconds(2));
         private static readonly Regex LeadingArticle = new Regex(@"^(?:the|a|an)\s+", RegexOptions.Compiled, TimeSpan.FromSeconds(2));
         private static readonly Regex Spaces = new Regex(@"\s+", RegexOptions.Compiled, TimeSpan.FromSeconds(2));
-        private static readonly Regex RestPrefix = new Regex(@"^[-–—:\s]+", RegexOptions.Compiled, TimeSpan.FromSeconds(2));
         private static readonly Regex SeasonSuffix = new Regex(@"\s+season\s+\d{1,2}\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromSeconds(2));
         private static readonly Regex InvalidName = new Regex(@"[<>:""/\\|?*\u0000-\u001f]", RegexOptions.Compiled, TimeSpan.FromSeconds(2));
         private static readonly Regex Extension = new Regex(@"\.[A-Za-z0-9]{2,5}$", RegexOptions.Compiled, TimeSpan.FromSeconds(2));
@@ -304,7 +346,7 @@ namespace NimboVoD.Cleaner
                 if (library != null)
                 {
                     var cleaned = options.StripQuality ? StripQuality(entry.Title ?? "", extra) : (entry.Title ?? "");
-                    var reason = MatchReason(cleaned, extra, options, indexed);
+                    var reason = MatchReason(cleaned, entry.Group, extra, options, indexed);
                     if (!string.IsNullOrEmpty(reason))
                     {
                         row.Disposition = "drop";
@@ -584,9 +626,9 @@ namespace NimboVoD.Cleaner
             };
         }
 
-        private static string MatchReason(string cleaned, Regex extra, PlanOptions options, Index indexed)
+        private static string MatchReason(string cleaned, string group, Regex extra, PlanOptions options, Index indexed)
         {
-            var episode = ParseEpisode(cleaned, extra);
+            var episode = ParseEpisode(cleaned, extra, group);
             if (episode != null)
             {
                 var showKey = OwnedShowKey(episode.Item1, indexed.Series, indexed.Seasons, extra);
@@ -756,22 +798,159 @@ namespace NimboVoD.Cleaner
             }
         }
 
-        private static Tuple<string, int, int, string> ParseEpisode(string title, Regex extra)
+        private static string TidyEdge(string value)
         {
-            var match = EpisodePattern.Match(StripQuality(title ?? "", extra));
+            return (Edge.Replace(value ?? "", "") ?? "").Trim();
+        }
+
+        private static string GroupKind(string group)
+        {
+            var text = group ?? "";
+            if (MovieGroup.IsMatch(text))
+            {
+                return "movie";
+            }
+            var live = LiveGroup.IsMatch(text);
+            var series = SeriesGroup.IsMatch(text);
+            if (!series && !live && (TvWord.IsMatch(text) || ShowWord.IsMatch(text)))
+            {
+                series = true;
+            }
+            return series ? "series" : "";
+        }
+
+        private static bool ShowIsReal(string show)
+        {
+            var text = (show ?? "").ToLowerInvariant().Replace("&", " and ");
+            text = NonWord.Replace(text, " ");
+            text = ArticleEdge.Replace(text, "");
+            text = Spaces.Replace(text, " ").Trim();
+            return text.Length >= 2;
+        }
+
+        private static string EpisodeText(string title, Regex extra)
+        {
+            var text = StripQuality(title ?? "", extra).Replace("/", " ").Replace("\\", " ");
+            text = BracketMarks.Replace(text, " ");
+            return Spaces.Replace(text, " ").Trim();
+        }
+
+        private static bool IsWeakCross(int season, int episode, int digits)
+        {
+            if (digits != 1)
+            {
+                return false;
+            }
+            return (season == 5 && episode == 1)
+                || (season == 7 && episode == 1)
+                || (season == 2 && episode == 0)
+                || (season == 4 && episode == 3)
+                || (season == 16 && episode == 9)
+                || (season == 21 && episode == 9);
+        }
+
+        private static Tuple<string, int, int, string> ParseEpisode(string title, Regex extra, string group)
+        {
+            var text = EpisodeText(title, extra);
+            if (text.Length == 0)
+            {
+                return null;
+            }
+            var match = EpisodePattern.Match(text);
             if (!match.Success)
             {
                 return null;
             }
-            var show = (match.Groups[1].Value ?? "").Trim();
-            if (show.Length == 0)
+            var crossed = match.Groups["s3"].Success;
+            var seasonText = match.Groups["s1"].Success
+                ? match.Groups["s1"].Value
+                : match.Groups["s2"].Success ? match.Groups["s2"].Value : match.Groups["s3"].Value;
+            var episodeGroup = match.Groups["e1"].Success
+                ? match.Groups["e1"]
+                : match.Groups["e3"].Success ? match.Groups["e3"] : match.Groups["e4"];
+            var season = int.Parse(seasonText);
+            var episode = int.Parse(episodeGroup.Value);
+            if (crossed && IsWeakCross(season, episode, episodeGroup.Value.Length))
             {
                 return null;
             }
-            var seasonText = match.Groups[2].Success ? match.Groups[2].Value : match.Groups[4].Value;
-            var episodeText = match.Groups[3].Success ? match.Groups[3].Value : match.Groups[5].Value;
-            var rest = RestPrefix.Replace((match.Groups[6].Value ?? "").Trim(), "");
-            return Tuple.Create(show, int.Parse(seasonText), int.Parse(episodeText), rest);
+            if (crossed && GroupKind(group) == "movie")
+            {
+                return null;
+            }
+            var show = TidyEdge(text.Substring(0, match.Index));
+            var rest = TidyEdge(text.Substring(match.Index + match.Length));
+            if (!ShowIsReal(show) || episode < 1 || season > 80)
+            {
+                return null;
+            }
+            return Tuple.Create(show, season, episode, rest);
+        }
+
+        private static Tuple<string, int> ParseSeasonPack(string title, Regex extra)
+        {
+            var text = EpisodeText(title, extra);
+            if (text.Length == 0)
+            {
+                return null;
+            }
+            var match = SeasonPack.Match(text);
+            if (!match.Success)
+            {
+                return null;
+            }
+            var show = TidyEdge(match.Groups["show"].Value);
+            if (!ShowIsReal(show))
+            {
+                return null;
+            }
+            var season = int.Parse(match.Groups["s1"].Success ? match.Groups["s1"].Value : match.Groups["s2"].Value);
+            if (season > 80)
+            {
+                return null;
+            }
+            return Tuple.Create(show, season);
+        }
+
+        private static string EpisodeFile(string show, int season, int number, string rest)
+        {
+            var label = !string.IsNullOrEmpty(rest)
+                ? show + " - S" + season.ToString("00") + "E" + number.ToString("00") + " - " + rest
+                : show + " - S" + season.ToString("00") + "E" + number.ToString("00");
+            return "TV/" + SafeSegment(show) + "/Season " + season.ToString("00") + "/" + SafeSegment(label) + ".strm";
+        }
+
+        private static string LibraryRelative(PlaylistEntry entry, string title, Regex extra)
+        {
+            var episode = ParseEpisode(title, extra, entry == null ? "" : entry.Group);
+            if (episode != null)
+            {
+                return EpisodeFile(episode.Item1, episode.Item2, episode.Item3, episode.Item4);
+            }
+            var group = entry == null ? "" : entry.Group;
+            var kind = GroupKind(group);
+            var packed = ParseSeasonPack(title, extra);
+            if (packed != null && kind != "movie")
+            {
+                var show = packed.Item1;
+                var season = packed.Item2;
+                var label = show + " - S" + season.ToString("00");
+                return "TV/" + SafeSegment(show) + "/Season " + season.ToString("00") + "/" + SafeSegment(label) + ".strm";
+            }
+            var leading = LeadingEpisode.Match(EpisodeText(title, extra));
+            var groupName = TidyEdge(group);
+            if (leading.Success && ShowIsReal(groupName) && GroupKind(groupName) == "")
+            {
+                var rest = TidyEdge(leading.Groups["rest"].Value);
+                return EpisodeFile(groupName, int.Parse(leading.Groups["s"].Value), int.Parse(leading.Groups["e"].Value), rest);
+            }
+            if (kind == "series")
+            {
+                var seriesName = SafeSegment(title);
+                return "TV/" + seriesName + "/" + seriesName + ".strm";
+            }
+            var name = SafeSegment(title);
+            return "Movies/" + name + "/" + name + ".strm";
         }
 
         private static string RelativePath(PlaylistEntry entry, string layout, bool strip, Regex extra)
@@ -788,20 +967,7 @@ namespace NimboVoD.Cleaner
             }
             if (layout == "library")
             {
-                var episode = ParseEpisode(title, extra);
-                if (episode != null)
-                {
-                    var show = episode.Item1;
-                    var season = episode.Item2;
-                    var number = episode.Item3;
-                    var rest = episode.Item4;
-                    var label = rest.Length > 0
-                        ? show + " - S" + season.ToString("00") + "E" + number.ToString("00") + " - " + rest
-                        : show + " - S" + season.ToString("00") + "E" + number.ToString("00");
-                    return "TV/" + SafeSegment(show) + "/Season " + season.ToString("00") + "/" + SafeSegment(label) + ".strm";
-                }
-                var name = SafeSegment(title);
-                return "Movies/" + name + "/" + name + ".strm";
+                return LibraryRelative(entry, title, extra);
             }
             var group = string.IsNullOrEmpty(entry.Group) ? "Ungrouped" : entry.Group;
             return SafeSegment(group) + "/" + SafeSegment(title) + ".strm";

@@ -107,6 +107,50 @@ namespace NimboVoD.Cleaner.Tests
         }
 
         [Fact]
+        public void LibraryLayoutPutsShowsAndMoviesInTheirFolders()
+        {
+            var entries = Cleaner.ParseM3u(
+                "#EXTM3U\n"
+                + "#EXTINF:-1 group-title=\"Movies\",The Office Season 1 Episode 1 - Pilot\nhttps://example.com/office\n"
+                + "#EXTINF:-1 group-title=\"TV\",Show Name [S01E01]\nhttps://example.com/brackets\n"
+                + "#EXTINF:-1 group-title=\"TV\",Other Show 1x1\nhttps://example.com/cross\n"
+                + "#EXTINF:-1 group-title=\"TV\",Third Show S01E01E02\nhttps://example.com/double\n"
+                + "#EXTINF:-1 group-title=\"Movies\",The 10x10 (2018)\nhttps://example.com/ten\n"
+                + "#EXTINF:-1 group-title=\"Series\",The 10x10 (2018)\nhttps://example.com/ten-series\n"
+                + "#EXTINF:-1 group-title=\"Movies\",The 8x10 Photo\nhttps://example.com/photo\n"
+                + "#EXTINF:-1 group-title=\"TV\",Breaking Bad Season 1\nhttps://example.com/pack\n"
+                + "#EXTINF:-1 group-title=\"TV Shows\",The Boys (2019)\nhttps://example.com/boys\n"
+                + "#EXTINF:-1 group-title=\"Movies\",The Boys (2019)\nhttps://example.com/boys-movie\n"
+                + "#EXTINF:-1 group-title=\"Live TV\",City News\nhttps://example.com/news\n"
+                + "#EXTINF:-1 group-title=\"The Office\",S01E01 Pilot\nhttps://example.com/leading\n"
+                + "#EXTINF:-1 group-title=\"Movies\",Alpha Show 1x01\nhttps://example.com/alpha\n"
+                + "#EXTINF:-1 group-title=\"TV Shows\",Beta Show 1x01\nhttps://example.com/beta\n"
+                + "#EXTINF:-1 group-title=\"Movies\",Film 4x3\nhttps://example.com/aspect\n"
+                + "#EXTINF:-1 group-title=\"Movies\",Star Wars Episode IV\nhttps://example.com/wars\n");
+            var planned = Cleaner.Plan(entries, new[]
+            {
+                Item("The 10x10", "Movie", 2018),
+            }, Options("library"));
+            Assert.Equal("TV/The Office/Season 01/The Office - S01E01 - Pilot.strm", ByTitle(planned, "The Office Season 1 Episode 1 - Pilot").Path);
+            Assert.Equal("TV/Show Name/Season 01/Show Name - S01E01.strm", ByTitle(planned, "Show Name [S01E01]").Path);
+            Assert.Equal("TV/Other Show/Season 01/Other Show - S01E01.strm", ByTitle(planned, "Other Show 1x1").Path);
+            Assert.Equal("TV/Third Show/Season 01/Third Show - S01E01.strm", ByTitle(planned, "Third Show S01E01E02").Path);
+            Assert.Equal("Movies/The 10x10 (2018)/The 10x10 (2018).strm", ByTitleGroup(planned, "The 10x10 (2018)", "Movies").Path);
+            Assert.Equal("drop", ByTitleGroup(planned, "The 10x10 (2018)", "Movies").Disposition);
+            Assert.Equal("TV/The 10x10 (2018)/The 10x10 (2018).strm", ByTitleGroup(planned, "The 10x10 (2018)", "Series").Path);
+            Assert.Equal("Movies/The 8x10 Photo/The 8x10 Photo.strm", ByTitle(planned, "The 8x10 Photo").Path);
+            Assert.Equal("TV/Breaking Bad/Season 01/Breaking Bad - S01.strm", ByTitle(planned, "Breaking Bad Season 1").Path);
+            Assert.Equal("TV/The Boys (2019)/The Boys (2019).strm", ByTitleGroup(planned, "The Boys (2019)", "TV Shows").Path);
+            Assert.Equal("Movies/The Boys (2019)/The Boys (2019).strm", ByTitleGroup(planned, "The Boys (2019)", "Movies").Path);
+            Assert.Equal("Movies/City News/City News.strm", ByTitle(planned, "City News").Path);
+            Assert.Equal("TV/The Office/Season 01/The Office - S01E01 - Pilot.strm", ByTitle(planned, "S01E01 Pilot").Path);
+            Assert.Equal("Movies/Alpha Show 1x01/Alpha Show 1x01.strm", ByTitle(planned, "Alpha Show 1x01").Path);
+            Assert.Equal("TV/Beta Show/Season 01/Beta Show - S01E01.strm", ByTitle(planned, "Beta Show 1x01").Path);
+            Assert.Equal("Movies/Film 4x3/Film 4x3.strm", ByTitle(planned, "Film 4x3").Path);
+            Assert.Equal("Movies/Star Wars Episode IV/Star Wars Episode IV.strm", ByTitle(planned, "Star Wars Episode IV").Path);
+        }
+
+        [Fact]
         public void DuplicateStreamsAndNumberedFilesFollowTheDesktopRules()
         {
             var copies = Cleaner.ParseM3u(
@@ -305,6 +349,11 @@ namespace NimboVoD.Cleaner.Tests
         private static PlanRow ByTitle(List<PlanRow> rows, string title)
         {
             return rows.First(row => row.Title == title);
+        }
+
+        private static PlanRow ByTitleGroup(List<PlanRow> rows, string title, string group)
+        {
+            return rows.First(row => row.Title == title && row.Group == group);
         }
 
         private static PlanRow Row(string path, string url, string disposition, string reason = "")

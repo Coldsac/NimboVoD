@@ -98,10 +98,30 @@ QUALITY = re.compile(
 )
 EMPTY_BRACKETS = re.compile(r"\[\s*\]")
 YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
-EPISODE = re.compile(
-    r"^(.*?)\s+(?:s(\d{1,2})\s*e(\d{1,3})|(\d{1,2})x(\d{2,3}))\b\s*(.*)$",
+# S01E01, Season 1 Episode 1, and 1x01. 1x01 needs a real show name in front of
+# it. A movie title like "The 10x10" has none, so it stays a movie.
+EPISODE_TOKEN = re.compile(
+    r"(?:(?<![a-z0-9])s(?P<s1>\d{1,2})\s*e(?P<e1>\d{1,3})(?:\s*-?\s*e(?P<e2>\d{1,3}))?"
+    r"|(?<![a-z0-9])season\s+(?P<s2>\d{1,2})\s+episode\s+(?P<e3>\d{1,3})"
+    r"|(?<![a-z0-9])(?P<s3>\d{1,2})x(?P<e4>\d{1,3})(?![a-z0-9]))",
     re.I,
 )
+SEASON_PACK = re.compile(
+    r"^(?P<show>.+?)\s+(?:s(?P<s1>\d{1,2})|season\s+(?P<s2>\d{1,2}))$",
+    re.I,
+)
+LEADING_EPISODE = re.compile(
+    r"^s(?P<s>\d{1,2})\s*e(?P<e>\d{1,3})(?:\s*-?\s*e\d{1,3})?\b\s*(?P<rest>.*)$",
+    re.I,
+)
+MOVIE_GROUP = re.compile(r"\b(?:movies?|films?|cinema)\b", re.I)
+SERIES_GROUP = re.compile(r"\b(?:series|animes?|cartoons?|tv\s*shows?|tv\s*series)\b", re.I)
+LIVE_GROUP = re.compile(r"\blive\b", re.I)
+TV_WORD = re.compile(r"\btv\b", re.I)
+SHOW_WORD = re.compile(r"\bshows?\b", re.I)
+EDGE = re.compile(r"^[\s\-–—:|]+|[\s\-–—:|]+$")
+# One episode digit: audio labels and picture shapes, not season 4 episode 3.
+WEAK_CROSS = {(5, 1), (7, 1), (2, 0), (4, 3), (16, 9), (21, 9)}
 ATTR = re.compile(r"""([A-Za-z0-9-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 RESERVED = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])$", re.I)
 PAGE_SIZE = 400
@@ -162,17 +182,107 @@ def normalize_title(value: str, extra: re.Pattern[str] | None = None) -> tuple[s
     return text, year
 
 
-def parse_episode(title: str, extra: re.Pattern[str] | None = None) -> tuple[str, int, int, str] | None:
-    match = EPISODE.match(strip_quality(title, extra))
+def tidy_edge(value: str) -> str:
+    return EDGE.sub("", value or "").strip()
+
+
+def group_kind(group: str) -> str:
+    """movie, series, or blank. Live TV is blank so a news title stays with movies."""
+    text = group or ""
+    movie = MOVIE_GROUP.search(text) is not None
+    if movie:
+        return "movie"
+    live = LIVE_GROUP.search(text) is not None
+    series = SERIES_GROUP.search(text) is not None
+    if not series and not live and (TV_WORD.search(text) or SHOW_WORD.search(text)):
+        series = True
+    return "series" if series else ""
+
+
+def show_is_real(show: str) -> bool:
+    text = (show or "").lower().replace("&", " and ")
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    # "The" alone is not a show. "The Office" and "Theater" still are.
+    text = re.sub(r"^(?:the|a|an)\b\s*", "", text).strip()
+    return len(text) >= 2
+
+
+def episode_text(title: str, extra: re.Pattern[str] | None = None) -> str:
+    text = strip_quality(title or "", extra).replace("/", " ").replace("\\", " ")
+    text = re.sub(r"[\[\]]", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def parse_episode(
+    title: str,
+    extra: re.Pattern[str] | None = None,
+    group: str | None = None,
+) -> tuple[str, int, int, str] | None:
+    text = episode_text(title, extra)
+    match = EPISODE_TOKEN.search(text) if text else None
     if not match:
         return None
-    show = (match.group(1) or "").strip()
-    season = int(match.group(2) or match.group(4))
-    episode = int(match.group(3) or match.group(5))
-    rest = re.sub(r"^[-–—:\s]+", "", (match.group(6) or "").strip())
-    if not show:
+    crossed = match.group("s3") is not None
+    season = int(match.group("s1") or match.group("s2") or match.group("s3"))
+    episode_digits = match.group("e1") or match.group("e3") or match.group("e4") or ""
+    episode = int(episode_digits)
+    # 5x1 is an audio label. 4x3 is a picture shape. 5x01 is still an episode.
+    if crossed and len(episode_digits) == 1 and (season, episode) in WEAK_CROSS:
+        return None
+    # "Some Movie 10x10" inside a movie group is a title. S01E01 still wins.
+    if crossed and group_kind(group or "") == "movie":
+        return None
+    show = tidy_edge(text[: match.start()])
+    rest = tidy_edge(text[match.end() :])
+    if not show_is_real(show) or episode < 1 or season > 80:
         return None
     return show, season, episode, rest
+
+
+def parse_season_pack(title: str, extra: re.Pattern[str] | None = None) -> tuple[str, int] | None:
+    text = episode_text(title, extra)
+    match = SEASON_PACK.match(text) if text else None
+    if not match:
+        return None
+    show = tidy_edge(match.group("show"))
+    if not show_is_real(show):
+        return None
+    season = int(match.group("s1") or match.group("s2"))
+    if season > 80:
+        return None
+    return show, season
+
+
+def episode_file(show: str, season: int, number: int, rest: str) -> str:
+    label = (
+        f"{show} - S{season:02d}E{number:02d} - {rest}"
+        if rest
+        else f"{show} - S{season:02d}E{number:02d}"
+    )
+    return f"TV/{safe_segment(show)}/Season {season:02d}/{safe_segment(label)}.strm"
+
+
+def library_relative(entry: dict, title: str, extra: re.Pattern[str] | None = None) -> str:
+    episode = parse_episode(title, extra, str(entry.get("group") or ""))
+    if episode:
+        show, season, number, rest = episode
+        return episode_file(show, season, number, rest)
+    kind = group_kind(str(entry.get("group") or ""))
+    packed = parse_season_pack(title, extra)
+    if packed and kind != "movie":
+        show, season = packed
+        label = f"{show} - S{season:02d}"
+        return f"TV/{safe_segment(show)}/Season {season:02d}/{safe_segment(label)}.strm"
+    leading = LEADING_EPISODE.match(episode_text(title, extra))
+    group = tidy_edge(str(entry.get("group") or ""))
+    if leading and show_is_real(group) and group_kind(group) == "":
+        rest = tidy_edge(leading.group("rest"))
+        return episode_file(group, int(leading.group("s")), int(leading.group("e")), rest)
+    if kind == "series":
+        name = safe_segment(title)
+        return f"TV/{name}/{name}.strm"
+    name = safe_segment(title)
+    return f"Movies/{name}/{name}.strm"
 
 
 def parse_m3u(source: str) -> list[dict]:
@@ -229,17 +339,7 @@ def relative_path(entry: dict, layout: str, strip: bool, extra: re.Pattern[str] 
     if layout == "flat":
         return f"{safe_segment(title)}.strm"
     if layout == "library":
-        episode = parse_episode(title, extra)
-        if episode:
-            show, season, number, rest = episode
-            label = (
-                f"{show} - S{season:02d}E{number:02d} - {rest}"
-                if rest
-                else f"{show} - S{season:02d}E{number:02d}"
-            )
-            return f"TV/{safe_segment(show)}/Season {season:02d}/{safe_segment(label)}.strm"
-        name = safe_segment(title)
-        return f"Movies/{name}/{name}.strm"
+        return library_relative(entry, title, extra)
     return f"{safe_segment(entry.get('group') or 'Ungrouped')}/{safe_segment(title)}.strm"
 
 
@@ -440,7 +540,7 @@ def plan_entries(entries: list[dict], library: list[dict] | None, options: dict)
             planned.append(row)
             continue
         cleaned = strip_quality(entry["title"], extra) if options["strip_quality"] else entry["title"]
-        episode = parse_episode(cleaned, extra)
+        episode = parse_episode(cleaned, extra, str(entry.get("group") or ""))
         reason = ""
         if episode:
             show, season, number, _rest = episode
@@ -1276,6 +1376,55 @@ def self_test() -> None:
         {"id": "3", "name": "Movies", "type": "movies"},
         {"id": "1", "name": "TV shows", "type": "tvshows"},
     ], listed
+
+    def library_path(group: str, title: str) -> str:
+        return relative_path({"title": title, "group": group, "url": "https://example.com/x"}, "library", True)
+
+    assert parse_episode("The 10x10 (2018)") is None
+    assert parse_episode("The 8x10 Photo") is None
+    assert parse_episode("Film 4x3") is None
+    assert parse_episode("Movie 5x1") is None
+    assert parse_episode("Show Name 1x1") == ("Show Name", 1, 1, "")
+    assert parse_episode("Show 5x01") == ("Show", 5, 1, "")
+    assert parse_episode("Show Name 1x01", None, "Movies") is None
+    assert library_path("Movies", "The Office Season 1 Episode 1 - Pilot") == (
+        "TV/The Office/Season 01/The Office - S01E01 - Pilot.strm"
+    )
+    assert library_path("Movies", "The Office - S01E01 - Pilot") == (
+        "TV/The Office/Season 01/The Office - S01E01 - Pilot.strm"
+    )
+    assert library_path("TV", "Show Name [S01E01]") == "TV/Show Name/Season 01/Show Name - S01E01.strm"
+    assert library_path("TV", "Show Name 1x1") == "TV/Show Name/Season 01/Show Name - S01E01.strm"
+    assert library_path("TV", "Show Name S01E01E02") == "TV/Show Name/Season 01/Show Name - S01E01.strm"
+    assert library_path("TV", "Show / Season 1 / Episode 3") == "TV/Show/Season 01/Show - S01E03.strm"
+    assert library_path("Movies", "The 10x10 (2018)") == "Movies/The 10x10 (2018)/The 10x10 (2018).strm"
+    assert library_path("", "The 10x10 (2018)") == "Movies/The 10x10 (2018)/The 10x10 (2018).strm"
+    assert library_path("Series", "The 10x10 (2018)") == "TV/The 10x10 (2018)/The 10x10 (2018).strm"
+    assert library_path("Movies", "The 8x10 Photo") == "Movies/The 8x10 Photo/The 8x10 Photo.strm"
+    assert library_path("Movies", "Film 4x3") == "Movies/Film 4x3/Film 4x3.strm"
+    assert library_path("Movies", "Movie 1080x720") == "Movies/Movie 1080x720/Movie 1080x720.strm"
+    assert library_path("Movies", "Star Wars Episode IV") == "Movies/Star Wars Episode IV/Star Wars Episode IV.strm"
+    assert library_path("TV", "Breaking Bad Season 1") == "TV/Breaking Bad/Season 01/Breaking Bad - S01.strm"
+    assert library_path("Movies", "Breaking Bad Season 1") == "Movies/Breaking Bad Season 1/Breaking Bad Season 1.strm"
+    assert library_path("TV Shows", "The Boys (2019)") == "TV/The Boys (2019)/The Boys (2019).strm"
+    assert library_path("Movies", "The Boys (2019)") == "Movies/The Boys (2019)/The Boys (2019).strm"
+    assert library_path("Live TV", "City News") == "Movies/City News/City News.strm"
+    assert library_path("The Office", "S01E01 Pilot") == "TV/The Office/Season 01/The Office - S01E01 - Pilot.strm"
+    assert library_path("Movies", "Alpha Show 1x01") == "Movies/Alpha Show 1x01/Alpha Show 1x01.strm"
+    assert library_path("TV Shows", "Beta Show 1x01") == "TV/Beta Show/Season 01/Beta Show - S01E01.strm"
+    assert library_path("Movie VOD", "Heart Of The Beast (2026)") == (
+        "Movies/Heart Of The Beast (2026)/Heart Of The Beast (2026).strm"
+    )
+    ten = parse_m3u(
+        '#EXTM3U\n#EXTINF:-1 group-title="Movies",The 10x10 (2018)\nhttps://example.com/ten\n'
+    )
+    ten_plan = plan_entries(
+        ten,
+        [{"name": "The 10x10", "year": 2018, "type": "Movie"}],
+        {"layout": "library", "strip_quality": True, "use_years": True, "match_filenames": True},
+    )
+    assert ten_plan[0]["disposition"] == "drop", ten_plan[0]
+    assert ten_plan[0]["path"] == "Movies/The 10x10 (2018)/The 10x10 (2018).strm", ten_plan[0]
     print("self-test ok")
 
 

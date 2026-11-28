@@ -102,7 +102,7 @@ The plugin adds a NimboVoD page to the server menu. It uses the server's own lib
 
 Turn on **Run now**, press Save, and the update starts. The checkbox clears, and **Last result** fills in as the run moves from playlists, to the library, to the folder. The line at the end is the counts: added, updated, unchanged, removed.
 
-Plugin 1.1.8. Built for Emby 4.8.11.
+Plugin 1.1.9. Built for Emby 4.8.11.
 
 ## Command line
 
