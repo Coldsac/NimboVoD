@@ -199,6 +199,147 @@ def group_kind(group: str) -> str:
     return "series" if series else ""
 
 
+def live_group(group: str) -> bool:
+    return group_kind(group) == "" and LIVE_GROUP.search(group or "") is not None
+
+
+def declared_kind(value: str) -> str:
+    return group_kind(value or "")
+
+
+def path_kind(path: str) -> str:
+    for part in (path or "").split("/"):
+        token = part.strip().lower()
+        if not token:
+            continue
+        if token == "series":
+            return "series"
+        if token in {"movie", "movies"}:
+            return "movie"
+    return ""
+
+
+def query_kind(query: str) -> str:
+    text = (query or "").lstrip("?")
+    if not text:
+        return ""
+    for pair in text.split("&"):
+        if not pair:
+            continue
+        key, _, value = pair.partition("=")
+        key = urllib.parse.unquote_plus(key).strip().lower()
+        if key not in {"type", "content_type", "media_type", "contenttype"}:
+            continue
+        kind = declared_kind(urllib.parse.unquote_plus(value).replace("+", " "))
+        if kind:
+            return kind
+    return ""
+
+
+def stream_kind(entry: dict | None) -> str:
+    if not entry:
+        return ""
+    kind = declared_kind(str(entry.get("tvg_type") or ""))
+    if kind:
+        return kind
+    url = str(entry.get("url") or "").strip()
+    if not url:
+        return ""
+    parsed = urllib.parse.urlparse(url)
+    kind = path_kind(parsed.path or url)
+    if kind:
+        return kind
+    return query_kind(parsed.query)
+
+
+def titles_match(left: str, right: str, extra: re.Pattern[str] | None = None) -> bool:
+    a, _year = normalize_title(left, extra)
+    b, _other = normalize_title(right, extra)
+    if not a or not b:
+        return False
+    return a == b or a.startswith(b + " ") or b.startswith(a + " ")
+
+
+def title_is_episode(
+    title: str,
+    extra: re.Pattern[str] | None,
+    group: str,
+) -> tuple[bool, str]:
+    episode = parse_episode(title, extra, group)
+    if episode:
+        return True, episode[0]
+    if group_kind(group) == "movie":
+        return False, ""
+    packed = parse_season_pack(title, extra)
+    if packed:
+        return True, packed[0]
+    leading = LEADING_EPISODE.match(episode_text(title, extra))
+    group_name = tidy_edge(group)
+    if leading and show_is_real(group_name) and group_kind(group_name) == "":
+        return True, group_name
+    return False, ""
+
+
+def playlist_series_context(
+    entries: list[dict], extra: re.Pattern[str] | None = None
+) -> tuple[set[str], bool]:
+    """Show-name groups and a TV-only playlist should not fall through to Movies."""
+    groups: dict[str, list] = {}
+    movie_marked = 0
+    episodes = 0
+    other = 0
+    for entry in entries:
+        group = str(entry.get("group") or "")
+        title = str(entry.get("title") or "")
+        gk = group_kind(group)
+        sk = stream_kind(entry)
+        is_episode, show = title_is_episode(title, extra, group)
+        if gk == "movie" or sk == "movie":
+            movie_marked += 1
+        elif is_episode or gk == "series" or sk == "series":
+            episodes += 1
+        else:
+            other += 1
+        if gk == "movie" or sk == "movie" or live_group(group):
+            continue
+        key = group.lower()
+        bucket = groups.setdefault(key, [0, 0, False])
+        if is_episode:
+            bucket[0] += 1
+            if show and titles_match(group, show, extra):
+                bucket[2] = True
+        else:
+            bucket[1] += 1
+    series_groups = {
+        key
+        for key, (episode_count, rest, named) in groups.items()
+        if named or (episode_count > 0 and episode_count >= rest)
+    }
+    series_default = movie_marked == 0 and episodes > other and episodes > 0
+    return series_groups, series_default
+
+
+def entry_kind(
+    entry: dict,
+    series_groups: set[str] | None = None,
+    series_default: bool = False,
+) -> str:
+    group = str(entry.get("group") or "")
+    kind = group_kind(group)
+    if kind:
+        return kind
+    kind = stream_kind(entry)
+    if kind:
+        return kind
+    if live_group(group):
+        return ""
+    if series_groups and group.lower() in series_groups:
+        return "series"
+    if series_default:
+        return "series"
+    return ""
+
+
 def show_is_real(show: str) -> bool:
     text = (show or "").lower().replace("&", " and ")
     text = re.sub(r"[^a-z0-9]+", " ", text)
@@ -262,12 +403,18 @@ def episode_file(show: str, season: int, number: int, rest: str) -> str:
     return f"TV/{safe_segment(show)}/Season {season:02d}/{safe_segment(label)}.strm"
 
 
-def library_relative(entry: dict, title: str, extra: re.Pattern[str] | None = None) -> str:
+def library_relative(
+    entry: dict,
+    title: str,
+    extra: re.Pattern[str] | None = None,
+    series_groups: set[str] | None = None,
+    series_default: bool = False,
+) -> str:
     episode = parse_episode(title, extra, str(entry.get("group") or ""))
     if episode:
         show, season, number, rest = episode
         return episode_file(show, season, number, rest)
-    kind = group_kind(str(entry.get("group") or ""))
+    kind = entry_kind(entry, series_groups, series_default)
     packed = parse_season_pack(title, extra)
     if packed and kind != "movie":
         show, season = packed
@@ -315,6 +462,10 @@ def parse_m3u(source: str) -> list[dict]:
                 pending = {
                     "title": title or attrs.get("tvg-name") or "Untitled",
                     "group": attrs.get("group-title") or ext_group or "Ungrouped",
+                    "tvg_type": attrs.get("tvg-type")
+                    or attrs.get("tvg-mediatype")
+                    or attrs.get("media-type")
+                    or "",
                     "url": "",
                 }
             continue
@@ -333,13 +484,20 @@ def safe_segment(name: str) -> str:
     return cleaned
 
 
-def relative_path(entry: dict, layout: str, strip: bool, extra: re.Pattern[str] | None = None) -> str:
+def relative_path(
+    entry: dict,
+    layout: str,
+    strip: bool,
+    extra: re.Pattern[str] | None = None,
+    series_groups: set[str] | None = None,
+    series_default: bool = False,
+) -> str:
     title = strip_quality(entry["title"], extra) if strip else re.sub(r"\s+", " ", entry["title"]).strip()
     title = title or entry["title"] or "Untitled"
     if layout == "flat":
         return f"{safe_segment(title)}.strm"
     if layout == "library":
-        return library_relative(entry, title, extra)
+        return library_relative(entry, title, extra, series_groups, series_default)
     return f"{safe_segment(entry.get('group') or 'Ungrouped')}/{safe_segment(title)}.strm"
 
 
@@ -517,8 +675,14 @@ def plan_entries(entries: list[dict], library: list[dict] | None, options: dict)
     used: set[str] = set()
     seen: set[str] = set()
     planned: list[dict] = []
+    series_groups: set[str] = set()
+    series_default = False
+    if options.get("layout") == "library":
+        series_groups, series_default = playlist_series_context(entries, extra)
     for entry in entries:
-        natural = relative_path(entry, options["layout"], options["strip_quality"], extra)
+        natural = relative_path(
+            entry, options["layout"], options["strip_quality"], extra, series_groups, series_default
+        )
         path = natural if drop_duplicate_strm else unique_path(natural, used)
         url = entry["url"].strip()
         row = {"title": entry["title"], "url": url, "path": path, "disposition": "keep", "reason": ""}
@@ -1425,6 +1589,44 @@ def self_test() -> None:
     )
     assert ten_plan[0]["disposition"] == "drop", ten_plan[0]
     assert ten_plan[0]["path"] == "Movies/The 10x10 (2018)/The 10x10 (2018).strm", ten_plan[0]
+    tv_only = parse_m3u(
+        "#EXTM3U\n"
+        '#EXTINF:-1 group-title="The Office",The Office (2005)\nhttps://example.com/office-show\n'
+        '#EXTINF:-1 group-title="The Office",The Office S01E01\nhttps://cdn.example/series/user/pass/e1.mkv\n'
+        '#EXTINF:-1 tvg-type="series" group-title="Netflix",Stranger Things\nhttps://cdn.example/vod/stranger.mkv\n'
+        '#EXTINF:-1 group-title="Netflix",Stranger Things S01E01\nhttps://cdn.example/vod/st-e1.mkv\n'
+        '#EXTINF:-1 group-title="Solo Show",Solo Show\nhttps://cdn.example/series/user/pass/solo.mkv\n'
+        '#EXTINF:-1 group-title="Brand New",Brand New\nhttps://example.com/brand-new\n'
+    )
+    tv_plan = plan_entries(
+        tv_only,
+        None,
+        {"layout": "library", "strip_quality": True, "use_years": True, "match_filenames": True},
+    )
+    tv_paths = {row["title"]: row["path"] for row in tv_plan}
+    assert tv_paths["The Office (2005)"].startswith("TV/"), tv_paths["The Office (2005)"]
+    assert tv_paths["The Office S01E01"].startswith("TV/"), tv_paths["The Office S01E01"]
+    assert tv_paths["Stranger Things"].startswith("TV/"), tv_paths["Stranger Things"]
+    assert tv_paths["Stranger Things S01E01"].startswith("TV/"), tv_paths["Stranger Things S01E01"]
+    assert tv_paths["Solo Show"].startswith("TV/"), tv_paths["Solo Show"]
+    assert tv_paths["Brand New"].startswith("TV/"), tv_paths["Brand New"]
+    assert all(not row["path"].startswith("Movies/") for row in tv_plan), tv_paths
+    mixed = parse_m3u(
+        "#EXTM3U\n"
+        '#EXTINF:-1 group-title="Movies",Dune (2021)\nhttps://cdn.example/movie/user/pass/dune.mkv\n'
+        '#EXTINF:-1 group-title="The Office",The Office (2005)\nhttps://cdn.example/series/user/pass/office.mkv\n'
+        '#EXTINF:-1 group-title="The Office",The Office S01E01\nhttps://cdn.example/series/user/pass/e1.mkv\n'
+    )
+    mixed_plan = plan_entries(
+        mixed,
+        None,
+        {"layout": "library", "strip_quality": True, "use_years": True, "match_filenames": True},
+    )
+    mixed_paths = {row["title"]: row["path"] for row in mixed_plan}
+    assert mixed_paths["Dune (2021)"].startswith("Movies/"), mixed_paths["Dune (2021)"]
+    assert mixed_paths["The Office (2005)"].startswith("TV/"), mixed_paths["The Office (2005)"]
+    assert mixed_paths["The Office S01E01"].startswith("TV/"), mixed_paths["The Office S01E01"]
+    assert library_path("Live TV", "City News") == "Movies/City News/City News.strm"
     print("self-test ok")
 
 

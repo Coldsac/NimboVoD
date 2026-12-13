@@ -10,6 +10,7 @@ namespace NimboVoD.Cleaner
     {
         public string Title { get; set; }
         public string Group { get; set; }
+        public string TvgType { get; set; }
         public string Url { get; set; }
     }
 
@@ -287,7 +288,21 @@ namespace NimboVoD.Cleaner
                         {
                             group = string.IsNullOrEmpty(extGroup) ? "Ungrouped" : extGroup;
                         }
-                        pending = new PlaylistEntry { Title = title, Group = group, Url = "" };
+                        string tvgType;
+                        if (!attrs.TryGetValue("tvg-type", out tvgType) || string.IsNullOrEmpty(tvgType))
+                        {
+                            if (!attrs.TryGetValue("tvg-mediatype", out tvgType) || string.IsNullOrEmpty(tvgType))
+                            {
+                                attrs.TryGetValue("media-type", out tvgType);
+                            }
+                        }
+                        pending = new PlaylistEntry
+                        {
+                            Title = title,
+                            Group = group,
+                            TvgType = tvgType ?? "",
+                            Url = "",
+                        };
                     }
                     continue;
                 }
@@ -311,9 +326,15 @@ namespace NimboVoD.Cleaner
             var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var seen = new HashSet<string>(StringComparer.Ordinal);
             var planned = new List<PlanRow>();
+            var seriesGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seriesDefault = false;
+            if (string.Equals(options.Layout, "library", StringComparison.OrdinalIgnoreCase))
+            {
+                seriesGroups = PlaylistSeriesContext(entries, extra, out seriesDefault);
+            }
             foreach (var entry in entries)
             {
-                var natural = RelativePath(entry, options.Layout, options.StripQuality, extra);
+                var natural = RelativePath(entry, options.Layout, options.StripQuality, extra, seriesGroups, seriesDefault);
                 var path = options.DropDuplicateStrm ? natural : UniquePath(natural, used);
                 var url = (entry.Url ?? "").Trim();
                 var row = new PlanRow
@@ -819,6 +840,227 @@ namespace NimboVoD.Cleaner
             return series ? "series" : "";
         }
 
+        private static bool LiveGroupName(string group)
+        {
+            return GroupKind(group) == "" && LiveGroup.IsMatch(group ?? "");
+        }
+
+        private static string PathKind(string path)
+        {
+            foreach (var part in (path ?? "").Split('/'))
+            {
+                var token = part.Trim().ToLowerInvariant();
+                if (token.Length == 0)
+                {
+                    continue;
+                }
+                if (token == "series")
+                {
+                    return "series";
+                }
+                if (token == "movie" || token == "movies")
+                {
+                    return "movie";
+                }
+            }
+            return "";
+        }
+
+        private static string QueryKind(string query)
+        {
+            var text = (query ?? "").TrimStart('?');
+            if (text.Length == 0)
+            {
+                return "";
+            }
+            foreach (var pair in text.Split('&'))
+            {
+                if (pair.Length == 0)
+                {
+                    continue;
+                }
+                var eq = pair.IndexOf('=');
+                var key = eq < 0 ? pair : pair.Substring(0, eq);
+                var value = eq < 0 ? "" : pair.Substring(eq + 1);
+                try
+                {
+                    key = Uri.UnescapeDataString(key.Replace("+", " ")).Trim().ToLowerInvariant();
+                    value = Uri.UnescapeDataString(value.Replace("+", " "));
+                }
+                catch (UriFormatException)
+                {
+                    key = key.Trim().ToLowerInvariant();
+                }
+                if (key != "type" && key != "content_type" && key != "media_type" && key != "contenttype")
+                {
+                    continue;
+                }
+                var kind = GroupKind(value);
+                if (kind.Length > 0)
+                {
+                    return kind;
+                }
+            }
+            return "";
+        }
+
+        private static string StreamKind(PlaylistEntry entry)
+        {
+            if (entry == null)
+            {
+                return "";
+            }
+            var kind = GroupKind(entry.TvgType ?? "");
+            if (kind.Length > 0)
+            {
+                return kind;
+            }
+            var url = (entry.Url ?? "").Trim();
+            if (url.Length == 0)
+            {
+                return "";
+            }
+            Uri uri;
+            if (Uri.TryCreate(url, UriKind.Absolute, out uri))
+            {
+                kind = PathKind(uri.AbsolutePath);
+                if (kind.Length > 0)
+                {
+                    return kind;
+                }
+                return QueryKind(uri.Query);
+            }
+            return PathKind(url);
+        }
+
+        private static bool TitlesMatch(string left, string right, Regex extra)
+        {
+            var a = Normalize(left, extra).Item1;
+            var b = Normalize(right, extra).Item1;
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b))
+            {
+                return false;
+            }
+            return a == b || a.StartsWith(b + " ", StringComparison.Ordinal) || b.StartsWith(a + " ", StringComparison.Ordinal);
+        }
+
+        private static bool TitleIsEpisode(string title, Regex extra, string group, out string show)
+        {
+            show = "";
+            var episode = ParseEpisode(title, extra, group);
+            if (episode != null)
+            {
+                show = episode.Item1;
+                return true;
+            }
+            if (GroupKind(group) == "movie")
+            {
+                return false;
+            }
+            var packed = ParseSeasonPack(title, extra);
+            if (packed != null)
+            {
+                show = packed.Item1;
+                return true;
+            }
+            var leading = LeadingEpisode.Match(EpisodeText(title, extra));
+            var groupName = TidyEdge(group);
+            if (leading.Success && ShowIsReal(groupName) && GroupKind(groupName) == "")
+            {
+                show = groupName;
+                return true;
+            }
+            return false;
+        }
+
+        private static HashSet<string> PlaylistSeriesContext(IReadOnlyList<PlaylistEntry> entries, Regex extra, out bool seriesDefault)
+        {
+            var groups = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
+            var movieMarked = 0;
+            var episodes = 0;
+            var other = 0;
+            if (entries != null)
+            {
+                foreach (var entry in entries)
+                {
+                    var group = entry == null ? "" : (entry.Group ?? "");
+                    var title = entry == null ? "" : (entry.Title ?? "");
+                    var groupKind = GroupKind(group);
+                    var stream = StreamKind(entry);
+                    string show;
+                    var isEpisode = TitleIsEpisode(title, extra, group, out show);
+                    if (groupKind == "movie" || stream == "movie")
+                    {
+                        movieMarked++;
+                    }
+                    else if (isEpisode || groupKind == "series" || stream == "series")
+                    {
+                        episodes++;
+                    }
+                    else
+                    {
+                        other++;
+                    }
+                    if (groupKind == "movie" || stream == "movie" || LiveGroupName(group))
+                    {
+                        continue;
+                    }
+                    int[] bucket;
+                    if (!groups.TryGetValue(group, out bucket))
+                    {
+                        bucket = new[] { 0, 0, 0 };
+                        groups[group] = bucket;
+                    }
+                    if (isEpisode)
+                    {
+                        bucket[0]++;
+                        if (!string.IsNullOrEmpty(show) && TitlesMatch(group, show, extra))
+                        {
+                            bucket[2] = 1;
+                        }
+                    }
+                    else
+                    {
+                        bucket[1]++;
+                    }
+                }
+            }
+            var seriesGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var pair in groups)
+            {
+                if (pair.Value[2] == 1 || (pair.Value[0] > 0 && pair.Value[0] >= pair.Value[1]))
+                {
+                    seriesGroups.Add(pair.Key);
+                }
+            }
+            seriesDefault = movieMarked == 0 && episodes > other && episodes > 0;
+            return seriesGroups;
+        }
+
+        private static string EntryKind(PlaylistEntry entry, HashSet<string> seriesGroups, bool seriesDefault)
+        {
+            var group = entry == null ? "" : (entry.Group ?? "");
+            var kind = GroupKind(group);
+            if (kind.Length > 0)
+            {
+                return kind;
+            }
+            kind = StreamKind(entry);
+            if (kind.Length > 0)
+            {
+                return kind;
+            }
+            if (LiveGroupName(group))
+            {
+                return "";
+            }
+            if (seriesGroups != null && seriesGroups.Contains(group))
+            {
+                return "series";
+            }
+            return seriesDefault ? "series" : "";
+        }
+
         private static bool ShowIsReal(string show)
         {
             var text = (show ?? "").ToLowerInvariant().Replace("&", " and ");
@@ -920,7 +1162,12 @@ namespace NimboVoD.Cleaner
             return "TV/" + SafeSegment(show) + "/Season " + season.ToString("00") + "/" + SafeSegment(label) + ".strm";
         }
 
-        private static string LibraryRelative(PlaylistEntry entry, string title, Regex extra)
+        private static string LibraryRelative(
+            PlaylistEntry entry,
+            string title,
+            Regex extra,
+            HashSet<string> seriesGroups,
+            bool seriesDefault)
         {
             var episode = ParseEpisode(title, extra, entry == null ? "" : entry.Group);
             if (episode != null)
@@ -928,7 +1175,7 @@ namespace NimboVoD.Cleaner
                 return EpisodeFile(episode.Item1, episode.Item2, episode.Item3, episode.Item4);
             }
             var group = entry == null ? "" : entry.Group;
-            var kind = GroupKind(group);
+            var kind = EntryKind(entry, seriesGroups, seriesDefault);
             var packed = ParseSeasonPack(title, extra);
             if (packed != null && kind != "movie")
             {
@@ -953,7 +1200,13 @@ namespace NimboVoD.Cleaner
             return "Movies/" + name + "/" + name + ".strm";
         }
 
-        private static string RelativePath(PlaylistEntry entry, string layout, bool strip, Regex extra)
+        private static string RelativePath(
+            PlaylistEntry entry,
+            string layout,
+            bool strip,
+            Regex extra,
+            HashSet<string> seriesGroups,
+            bool seriesDefault)
         {
             var raw = entry.Title ?? "";
             var title = strip ? StripQuality(raw, extra) : Spaces.Replace(raw, " ").Trim();
@@ -967,7 +1220,7 @@ namespace NimboVoD.Cleaner
             }
             if (layout == "library")
             {
-                return LibraryRelative(entry, title, extra);
+                return LibraryRelative(entry, title, extra, seriesGroups, seriesDefault);
             }
             var group = string.IsNullOrEmpty(entry.Group) ? "Ungrouped" : entry.Group;
             return SafeSegment(group) + "/" + SafeSegment(title) + ".strm";
