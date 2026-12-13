@@ -151,6 +151,37 @@ namespace NimboVoD.Cleaner.Tests
         }
 
         [Fact]
+        public void ATvOnlyPlaylistDoesNotAlsoLandInMovies()
+        {
+            var tvOnly = Cleaner.ParseM3u(
+                "#EXTM3U\n"
+                + "#EXTINF:-1 group-title=\"The Office\",The Office (2005)\nhttps://example.com/office-show\n"
+                + "#EXTINF:-1 group-title=\"The Office\",The Office S01E01\nhttps://cdn.example/series/user/pass/e1.mkv\n"
+                + "#EXTINF:-1 tvg-type=\"series\" group-title=\"Netflix\",Stranger Things\nhttps://cdn.example/vod/stranger.mkv\n"
+                + "#EXTINF:-1 group-title=\"Netflix\",Stranger Things S01E01\nhttps://cdn.example/vod/st-e1.mkv\n"
+                + "#EXTINF:-1 group-title=\"Solo Show\",Solo Show\nhttps://cdn.example/series/user/pass/solo.mkv\n"
+                + "#EXTINF:-1 group-title=\"Brand New\",Brand New\nhttps://example.com/brand-new\n");
+            var tvPlan = Cleaner.Plan(tvOnly, null, Options("library"));
+            Assert.StartsWith("TV/", ByTitle(tvPlan, "The Office (2005)").Path);
+            Assert.StartsWith("TV/", ByTitle(tvPlan, "The Office S01E01").Path);
+            Assert.StartsWith("TV/", ByTitle(tvPlan, "Stranger Things").Path);
+            Assert.StartsWith("TV/", ByTitle(tvPlan, "Stranger Things S01E01").Path);
+            Assert.StartsWith("TV/", ByTitle(tvPlan, "Solo Show").Path);
+            Assert.StartsWith("TV/", ByTitle(tvPlan, "Brand New").Path);
+            Assert.DoesNotContain(tvPlan, row => row.Path.StartsWith("Movies/", StringComparison.Ordinal));
+
+            var mixed = Cleaner.ParseM3u(
+                "#EXTM3U\n"
+                + "#EXTINF:-1 group-title=\"Movies\",Dune (2021)\nhttps://cdn.example/movie/user/pass/dune.mkv\n"
+                + "#EXTINF:-1 group-title=\"The Office\",The Office (2005)\nhttps://cdn.example/series/user/pass/office.mkv\n"
+                + "#EXTINF:-1 group-title=\"The Office\",The Office S01E01\nhttps://cdn.example/series/user/pass/e1.mkv\n");
+            var mixedPlan = Cleaner.Plan(mixed, null, Options("library"));
+            Assert.StartsWith("Movies/", ByTitle(mixedPlan, "Dune (2021)").Path);
+            Assert.StartsWith("TV/", ByTitle(mixedPlan, "The Office (2005)").Path);
+            Assert.StartsWith("TV/", ByTitle(mixedPlan, "The Office S01E01").Path);
+        }
+
+        [Fact]
         public void DuplicateStreamsAndNumberedFilesFollowTheDesktopRules()
         {
             var copies = Cleaner.ParseM3u(
