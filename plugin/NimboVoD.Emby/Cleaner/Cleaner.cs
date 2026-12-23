@@ -443,7 +443,86 @@ namespace NimboVoD.Cleaner
                 }
                 Report(onProgress, index + 1, total);
             }
+            foreach (var leftover in LeftoverMatchFiles(folder, planned))
+            {
+                counts.Removed++;
+                if (apply)
+                {
+                    try
+                    {
+                        File.Delete(leftover.Item1);
+                        RemoveEmptyParents(leftover.Item1, folder);
+                    }
+                    catch (Exception)
+                    {
+                        counts.Removed--;
+                    }
+                }
+            }
             return counts;
+        }
+
+        public static List<Tuple<string, string>> LeftoverMatchFiles(string folder, IReadOnlyList<PlanRow> planned)
+        {
+            var found = new List<Tuple<string, string>>();
+            if (string.IsNullOrWhiteSpace(folder) || planned == null || !Directory.Exists(folder))
+            {
+                return found;
+            }
+            var plannedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var keepUrls = new HashSet<string>(StringComparer.Ordinal);
+            var dropUrls = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var row in planned)
+            {
+                if (row == null)
+                {
+                    continue;
+                }
+                if (!string.IsNullOrWhiteSpace(row.Path))
+                {
+                    plannedPaths.Add(Slash(row.Path));
+                }
+                var url = (row.Url ?? "").Trim();
+                if (url.Length == 0)
+                {
+                    continue;
+                }
+                if (row.Disposition == "keep")
+                {
+                    keepUrls.Add(url);
+                }
+                else
+                {
+                    dropUrls.Add(url);
+                }
+            }
+            dropUrls.ExceptWith(keepUrls);
+            if (dropUrls.Count == 0)
+            {
+                return found;
+            }
+            var root = Path.GetFullPath(folder);
+            var prefix = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            foreach (var file in Directory.EnumerateFiles(root, "*.strm", SearchOption.AllDirectories))
+            {
+                var full = Path.GetFullPath(file);
+                if (!full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                var relative = Slash(full.Substring(prefix.Length));
+                if (plannedPaths.Contains(relative))
+                {
+                    continue;
+                }
+                var text = StrmText(file);
+                if (string.IsNullOrEmpty(text) || keepUrls.Contains(text) || !dropUrls.Contains(text))
+                {
+                    continue;
+                }
+                found.Add(Tuple.Create(full, relative));
+            }
+            return found;
         }
 
         public static CleanupCounts CleanupFolder(string folder, IReadOnlyList<PlanRow> planned, bool apply)

@@ -41,7 +41,7 @@ ERROR_FG = "#f0c8d0"
 ERROR_LINE = "#c45d6e"
 MAX_PLAYLIST_BYTES = 80 * 1024 * 1024
 TREE_LIMIT = 2500
-APP_VERSION = "1.18"
+APP_VERSION = "1.19"
 RELEASES_URL = "https://api.github.com/repos/Coldsac/NimboVoD/releases?per_page=30"
 
 LAYOUT_HINTS = {
@@ -3284,6 +3284,12 @@ class App(tk.Tk):
             target = self.cleaner.inside(folder, row["path"])
             if target.is_file():
                 removed += 1
+        for _path, relative in self.cleaner.leftover_match_files(folder, rows):
+            key = relative.replace("\\", "/").lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            removed += 1
         return removed
 
     def _write_status(self, folder: Path, counts: object, fallback_kept: int) -> str:
