@@ -347,6 +347,87 @@ namespace NimboVoD.Cleaner.Tests
             }
         }
 
+        [Fact]
+        public void EmbyMatchesDeleteLeftoverStrmFilesAndLibraryUpdatesDoToo()
+        {
+            var directory = Path.Combine(Path.GetTempPath(), "nimbovod-match-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(directory);
+            try
+            {
+                var matrixPlan = Path.Combine(directory, "Movies", "The Matrix (1999)");
+                Directory.CreateDirectory(matrixPlan);
+                File.WriteAllText(Path.Combine(matrixPlan, "The Matrix (1999).strm"), "https://example.com/matrix\n");
+                File.WriteAllText(Path.Combine(directory, "Movies", "The Matrix (1999).strm"), "https://example.com/matrix\n");
+                var bladePlan = Path.Combine(directory, "Movies", "Blade Runner 2049");
+                Directory.CreateDirectory(bladePlan);
+                File.WriteAllText(Path.Combine(bladePlan, "Blade Runner 2049.strm"), "https://example.com/blade\n");
+                File.WriteAllText(Path.Combine(directory, "Movies", "Blade Runner 2049.strm"), "https://example.com/blade\n");
+                var dunePlan = Path.Combine(directory, "Movies", "Dune (1984)");
+                Directory.CreateDirectory(dunePlan);
+                File.WriteAllText(Path.Combine(dunePlan, "Dune (1984).strm"), "https://example.com/dune\n");
+                File.WriteAllText(Path.Combine(directory, "Movies", "Dune (1984).strm"), "https://example.com/dune\n");
+                File.WriteAllText(Path.Combine(directory, "Other.strm"), "https://example.com/other\n");
+                var entries = Cleaner.ParseM3u(
+                    "#EXTM3U\n"
+                    + "#EXTINF:-1 group-title=\"Movies\",The Matrix (1999)\nhttps://example.com/matrix\n"
+                    + "#EXTINF:-1 group-title=\"Movies\",Blade Runner 2049\nhttps://example.com/blade\n"
+                    + "#EXTINF:-1 group-title=\"Movies\",Dune (1984)\nhttps://example.com/dune\n");
+                var options = Options("library");
+                options.OutputFolder = directory;
+                var existing = Cleaner.Plan(entries, new[]
+                {
+                    new LibraryItem
+                    {
+                        Name = "The Matrix",
+                        Type = "Movie",
+                        Year = 1999,
+                        Path = "Z:/Movies/The Matrix (1999)/movie.mkv",
+                    },
+                }, options);
+                var preview = Cleaner.WritePlan(directory, existing, false, null);
+                Assert.Equal(2, preview.Removed);
+                Assert.True(File.Exists(Path.Combine(directory, "Movies", "The Matrix (1999).strm")));
+                var applied = Cleaner.WritePlan(directory, existing, true, null);
+                Assert.Equal(2, applied.Removed);
+                Assert.False(File.Exists(Path.Combine(matrixPlan, "The Matrix (1999).strm")));
+                Assert.False(File.Exists(Path.Combine(directory, "Movies", "The Matrix (1999).strm")));
+                Assert.True(File.Exists(Path.Combine(bladePlan, "Blade Runner 2049.strm")));
+                Assert.True(File.Exists(Path.Combine(directory, "Movies", "Blade Runner 2049.strm")));
+                Assert.True(File.Exists(Path.Combine(dunePlan, "Dune (1984).strm")));
+                Assert.True(File.Exists(Path.Combine(directory, "Movies", "Dune (1984).strm")));
+                Assert.Equal("https://example.com/other\n", File.ReadAllText(Path.Combine(directory, "Other.strm")));
+
+                var updated = Cleaner.Plan(entries, new[]
+                {
+                    new LibraryItem
+                    {
+                        Name = "The Matrix",
+                        Type = "Movie",
+                        Year = 1999,
+                        Path = "Z:/Movies/The Matrix (1999)/movie.mkv",
+                    },
+                    new LibraryItem
+                    {
+                        Name = "Dune",
+                        Type = "Movie",
+                        Year = 1984,
+                        Path = "Z:/Movies/Dune (1984)/movie.mkv",
+                    },
+                }, options);
+                var later = Cleaner.WritePlan(directory, updated, true, null);
+                Assert.Equal(2, later.Removed);
+                Assert.False(File.Exists(Path.Combine(dunePlan, "Dune (1984).strm")));
+                Assert.False(File.Exists(Path.Combine(directory, "Movies", "Dune (1984).strm")));
+                Assert.True(File.Exists(Path.Combine(bladePlan, "Blade Runner 2049.strm")));
+                Assert.True(File.Exists(Path.Combine(directory, "Movies", "Blade Runner 2049.strm")));
+                Assert.Equal("https://example.com/other\n", File.ReadAllText(Path.Combine(directory, "Other.strm")));
+            }
+            finally
+            {
+                Directory.Delete(directory, true);
+            }
+        }
+
         private static PlanOptions Options(string layout)
         {
             return new PlanOptions

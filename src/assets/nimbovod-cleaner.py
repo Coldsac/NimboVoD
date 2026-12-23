@@ -1069,15 +1069,74 @@ def remove_empty_dirs(root: Path) -> int:
     return removed
 
 
+def plan_keep_and_drop_urls(planned: list[dict]) -> tuple[set[str], set[str], set[str]]:
+    """Planned paths, keep addresses, and drop addresses that no keep row still uses."""
+    planned_paths: set[str] = set()
+    keep_urls: set[str] = set()
+    drop_urls: set[str] = set()
+    for row in planned:
+        path = str(row.get("path", "")).replace("\\", "/").lower()
+        url = str(row.get("url", "")).strip()
+        if path:
+            planned_paths.add(path)
+        if row.get("disposition") == "keep":
+            if url:
+                keep_urls.add(url)
+        elif url:
+            drop_urls.add(url)
+    drop_urls -= keep_urls
+    return planned_paths, keep_urls, drop_urls
+
+
+def leftover_match_files(out: Path, planned: list[dict]) -> list[tuple[Path, str]]:
+    """Find .strm files whose address belongs to a dropped stream, including older paths.
+
+    A path already in the plan is left for the planned write. A file whose
+    address is still kept stays. Unrelated .strm files stay. The returned pairs
+    are the file and its path under the output folder.
+    """
+    planned_paths, keep_urls, drop_urls = plan_keep_and_drop_urls(planned)
+    if not drop_urls:
+        return []
+    try:
+        root = out.resolve()
+    except OSError:
+        return []
+    if not root.is_dir():
+        return []
+    found: list[tuple[Path, str]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        current = Path(dirpath)
+        dirnames[:] = [name for name in dirnames if not (current / name).is_symlink()]
+        for name in filenames:
+            if not name.lower().endswith(".strm"):
+                continue
+            path = current / name
+            if path.is_symlink():
+                continue
+            try:
+                relative = path.resolve().relative_to(root).as_posix()
+            except (OSError, ValueError):
+                continue
+            if relative.lower() in planned_paths:
+                continue
+            current_url = strm_text(path)
+            if not current_url or current_url in keep_urls or current_url not in drop_urls:
+                continue
+            found.append((path, relative))
+    return found
+
+
 def write_plan(out: Path, planned: list[dict], apply: bool, on_progress=None) -> dict[str, int]:
     """Add missing .strm files, replace changed addresses, and delete planned drops.
 
     A file whose text already matches the planned URL is left untouched. A path
-    that a keep row writes is never deleted. Deleting a file also removes the
-    empty folders above it, and the output folder itself stays. Files that are
-    not in the plan are not scanned and not removed. apply=False counts the
-    same actions and writes nothing. on_progress, when set, is called as
-    on_progress(done, total).
+    that a keep row writes is never deleted. A dropped stream also loses any
+    other .strm file in the folder that still holds that address, including a
+    copy left by an older layout. Deleting a file also removes the empty folders
+    above it, and the output folder itself stays. Unrelated .strm files stay.
+    apply=False counts the same actions and writes nothing. on_progress, when
+    set, is called as on_progress(done, total).
     """
     counts = {"added": 0, "updated": 0, "unchanged": 0, "removed": 0}
     root = out.resolve()
@@ -1122,6 +1181,22 @@ def write_plan(out: Path, planned: list[dict], apply: bool, on_progress=None) ->
                 remove_empty_parents(target.parent, root)
             print(f"{'deleted' if apply else 'would delete'}  {row['path']}  ({row['reason']})")
         report(index)
+    drop_reasons = {
+        str(row.get("url", "")).strip(): str(row.get("reason") or "Already in Emby")
+        for row in planned
+        if row.get("disposition") != "keep" and str(row.get("url", "")).strip()
+    }
+    for path, relative in leftover_match_files(out, planned):
+        counts["removed"] += 1
+        reason = drop_reasons.get(strm_text(path) or "", "Already in Emby")
+        if apply:
+            try:
+                path.unlink()
+            except OSError:
+                counts["removed"] -= 1
+                continue
+            remove_empty_parents(path.parent, root)
+        print(f"{'deleted' if apply else 'would delete'}  {relative}  ({reason})")
     kept = sum(1 for row in planned if row["disposition"] == "keep")
     dropped = len(planned) - kept
     print("")
@@ -1526,6 +1601,70 @@ def self_test() -> None:
         assert not gone.exists()
         assert (folder / "poster.jpg").read_text(encoding="utf-8") == "picture"
         assert (stay / "Blade Runner 2049.strm").is_file()
+    with tempfile.TemporaryDirectory() as directory:
+        folder = Path(directory)
+        leftover = folder / "Movies" / "The Matrix (1999).strm"
+        leftover.parent.mkdir(parents=True)
+        leftover.write_text("https://example.com/matrix\n", encoding="utf-8")
+        planned_match = folder / "Movies" / "The Matrix (1999)"
+        planned_match.mkdir()
+        (planned_match / "The Matrix (1999).strm").write_text("https://example.com/matrix\n", encoding="utf-8")
+        stay = folder / "Movies" / "Blade Runner 2049"
+        stay.mkdir()
+        (stay / "Blade Runner 2049.strm").write_text("https://example.com/blade\n", encoding="utf-8")
+        unmatched_old = folder / "Movies" / "Blade Runner 2049.strm"
+        unmatched_old.write_text("https://example.com/blade\n", encoding="utf-8")
+        (folder / "Other.strm").write_text("https://example.com/other\n", encoding="utf-8")
+        dune_old = folder / "Movies" / "Dune (1984).strm"
+        dune_old.write_text("https://example.com/dune\n", encoding="utf-8")
+        dune_plan = folder / "Movies" / "Dune (1984)"
+        dune_plan.mkdir()
+        (dune_plan / "Dune (1984).strm").write_text("https://example.com/dune\n", encoding="utf-8")
+        entries = parse_m3u(
+            "#EXTM3U\n"
+            '#EXTINF:-1 group-title="Movies",The Matrix (1999)\nhttps://example.com/matrix\n'
+            '#EXTINF:-1 group-title="Movies",Blade Runner 2049\nhttps://example.com/blade\n'
+            '#EXTINF:-1 group-title="Movies",Dune (1984)\nhttps://example.com/dune\n'
+        )
+        options = {
+            "layout": "library",
+            "strip_quality": True,
+            "use_years": True,
+            "match_filenames": True,
+            "drop_duplicate_strm": True,
+            "out": str(folder),
+        }
+        existing = plan_entries(
+            entries,
+            [{"name": "The Matrix", "year": 1999, "type": "Movie", "path": "Z:/Movies/The Matrix (1999)/movie.mkv"}],
+            options,
+        )
+        preview = write_plan(folder, existing, False)
+        assert preview["removed"] == 2, preview
+        assert leftover.is_file() and (planned_match / "The Matrix (1999).strm").is_file()
+        applied = write_plan(folder, existing, True)
+        assert applied["removed"] == 2, applied
+        assert not leftover.exists()
+        assert not planned_match.exists()
+        assert unmatched_old.is_file()
+        assert (stay / "Blade Runner 2049.strm").is_file()
+        assert (folder / "Other.strm").is_file()
+        assert dune_old.is_file()
+        updated = plan_entries(
+            entries,
+            [
+                {"name": "The Matrix", "year": 1999, "type": "Movie", "path": "Z:/Movies/The Matrix (1999)/movie.mkv"},
+                {"name": "Dune", "year": 1984, "type": "Movie", "path": "Z:/Movies/Dune (1984)/movie.mkv"},
+            ],
+            options,
+        )
+        later = write_plan(folder, updated, True)
+        assert later["removed"] == 2, later
+        assert not dune_old.exists()
+        assert not dune_plan.exists()
+        assert unmatched_old.is_file()
+        assert (stay / "Blade Runner 2049.strm").is_file()
+        assert (folder / "Other.strm").read_text(encoding="utf-8") == "https://example.com/other\n"
     listed = library_rows(
         {
             "Items": [

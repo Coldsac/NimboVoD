@@ -24,7 +24,7 @@ The same rules run in two places. The desktop app is for the machine in front of
 1. **Load playlists.** Each link is downloaded and each local file is read. One playlist can fail. The others still load. A playlist over 80 MB is refused.
 2. **Read Emby.** Movies, shows, and episodes are collected from the libraries you choose. A file that already ends in `.strm` is skipped, so NimboVoD does not treat its own copies as something you own.
 3. **Plan.** Every stream becomes a row: a file path, and either **New** or **Leave out**, with the reason.
-4. **Write.** Missing `.strm` files are added. A file whose address changed is replaced. A file that already matches is left untouched. A planned drop that is sitting in the folder is deleted.
+4. **Write.** Missing `.strm` files are added. A file whose address changed is replaced. A file that already matches is left untouched. A planned drop that is sitting in the folder is deleted, including a copy of that stream left at an older path.
 
 ## The window
 
@@ -86,9 +86,9 @@ A write only touches paths that are in the plan.
 | Added | The `.strm` file was missing. |
 | Updated | The file was there, and the address changed. |
 | Unchanged | The file already contained that address. |
-| Removed | A planned drop was deleted, and empty folders above it were removed. |
+| Removed | A planned drop was deleted, including a leftover copy of that stream, and empty folders above it were removed. |
 
-Files that are not part of the plan stay where they are. The save folder itself stays.
+A `.strm` file whose address is still kept stays. An unrelated `.strm` file stays. The save folder itself stays.
 
 **Clean up folders** is a second pass over every `.strm` file in the save folder. A file whose address matches a kept stream is moved into that stream's folder. Every other `.strm` file is deleted. Pictures, notes, and other files stay. Empty folders are removed afterward. The desktop app asks before this pass. On the plugin, turn on **Clean up folders** and press Save.
 

@@ -3284,6 +3284,12 @@ class App(tk.Tk):
             target = self.cleaner.inside(folder, row["path"])
             if target.is_file():
                 removed += 1
+        for _path, relative in self.cleaner.leftover_match_files(folder, rows):
+            key = relative.replace("\\", "/").lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            removed += 1
         return removed
 
     def _write_status(self, folder: Path, counts: object, fallback_kept: int) -> str:
